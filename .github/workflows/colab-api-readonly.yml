@@ -1,5 +1,5 @@
 
-name: Colab API read-only check
+name: Colab Runtime Specs Check
 
 on:
   workflow_dispatch:
@@ -8,12 +8,12 @@ permissions:
   contents: read
 
 jobs:
-  check-colab-api:
+  check-colab-runtime-specs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      - name: Check Colab API
+      - name: Get Colab Runtime Specifications
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
@@ -28,9 +28,6 @@ jobs:
             echo "Required GitHub Secrets are missing."
             exit 1
           fi
-
-          echo "Client ID fingerprint:"
-          printf '%s' "$GOOGLE_OAUTH_CLIENT_ID" | sha256sum
 
           echo "Requesting Google access token..."
 
@@ -57,19 +54,41 @@ jobs:
           unset TOKEN_RESPONSE TOKEN_BODY
 
           echo "Google authentication successful."
-          echo "Checking Colab API..."
+          echo "Fetching Colab runtime specifications..."
 
-          STATUS="$(curl --silent --output /dev/null --write-out "%{http_code}" \
+          API_RESPONSE="$(curl --silent --show-error \
+            -w '\nHTTP_STATUS:%{http_code}' \
             -H "Authorization: Bearer ${ACCESS_TOKEN}" \
             "https://colaboratory.googleapis.com/v1beta/runtimespecs")"
 
+          HTTP_STATUS="${API_RESPONSE##*HTTP_STATUS:}"
+          API_BODY="${API_RESPONSE%$'\n'HTTP_STATUS:*}"
+
           unset ACCESS_TOKEN
 
-          echo "runtimespecs.list HTTP status: ${STATUS}"
+          echo "Colab API HTTP status: ${HTTP_STATUS}"
 
-          if [ "$STATUS" = "200" ]; then
-            echo "Colab read-only API check passed."
-          else
-            echo "Colab read-only API check failed."
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Colab API request failed:"
+            echo "$API_BODY"
             exit 1
           fi
+
+          echo "Available runtime specifications:"
+
+          python -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          specs = data.get("runtimeSpecs", [])
+
+          print("Number of runtime specifications:", len(specs))
+
+          for index, item in enumerate(specs, 1):
+              print(f"\n--- Runtime Specification {index} ---")
+              print(json.dumps(item, indent=2))
+          ' <<< "$API_BODY"
+
+          unset API_RESPONSE API_BODY
+
+          echo ""
+          echo "Colab runtime specifications retrieved successfully."
