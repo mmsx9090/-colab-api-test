@@ -1,0 +1,61 @@
+name: Colab API read-only check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-colab-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check Colab API
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          GOOGLE_OAUTH_REFRESH_TOKEN: ${{ secrets.GOOGLE_OAUTH_REFRESH_TOKEN }}
+
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ] || \
+             [ -z "${GOOGLE_OAUTH_CLIENT_SECRET:-}" ] || \
+             [ -z "${GOOGLE_OAUTH_REFRESH_TOKEN:-}" ]; then
+            echo "Required GitHub Secrets are missing."
+            exit 1
+          fi
+
+          TOKEN_RESPONSE="$(curl --silent --show-error --fail \
+            -X POST "https://oauth2.googleapis.com/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "client_id=${GOOGLE_OAUTH_CLIENT_ID}" \
+            --data-urlencode "client_secret=${GOOGLE_OAUTH_CLIENT_SECRET}" \
+            --data-urlencode "refresh_token=${GOOGLE_OAUTH_REFRESH_TOKEN}" \
+            --data-urlencode "grant_type=refresh_token")"
+
+          ACCESS_TOKEN="$(python -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<< "$TOKEN_RESPONSE")"
+          unset TOKEN_RESPONSE
+
+          RUNTIME_STATUS="$(curl --silent --output /dev/null --write-out "%{http_code}" \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            "https://colab.googleapis.com/v1beta/runtimes")"
+
+          echo "runtimes.list HTTP status: ${RUNTIME_STATUS}"
+
+          SPECS_STATUS="$(curl --silent --output /dev/null --write-out "%{http_code}" \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            "https://colab.googleapis.com/v1beta/runtimespecs")"
+
+          echo "runtimespecs.list HTTP status: ${SPECS_STATUS}"
+
+          unset ACCESS_TOKEN
+
+          if [ "$RUNTIME_STATUS" = "200" ] && [ "$SPECS_STATUS" = "200" ]; then
+            echo "Colab API check passed."
+          else
+            echo "Colab API check failed."
+            exit 1
+          fi
