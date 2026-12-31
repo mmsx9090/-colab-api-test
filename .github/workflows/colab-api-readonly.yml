@@ -29,6 +29,9 @@ jobs:
             exit 1
           fi
 
+          echo "Client ID fingerprint:"
+          printf '%s' "$GOOGLE_OAUTH_CLIENT_ID" | sha256sum
+
           echo "Requesting Google access token..."
 
           TOKEN_RESPONSE="$(curl --silent --show-error \
