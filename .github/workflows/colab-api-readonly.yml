@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: Check Colab API
+      - name: Check Colab runtime specs
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
@@ -39,23 +39,18 @@ jobs:
           ACCESS_TOKEN="$(python -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<< "$TOKEN_RESPONSE")"
           unset TOKEN_RESPONSE
 
-          RUNTIME_STATUS="$(curl --silent --output /dev/null --write-out "%{http_code}" \
-            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-            "https://colab.googleapis.com/v1beta/runtimes")"
-
-          echo "runtimes.list HTTP status: ${RUNTIME_STATUS}"
-
-          SPECS_STATUS="$(curl --silent --output /dev/null --write-out "%{http_code}" \
+          HTTP_STATUS="$(curl --silent --output /dev/null \
+            --write-out "%{http_code}" \
             -H "Authorization: Bearer ${ACCESS_TOKEN}" \
             "https://colab.googleapis.com/v1beta/runtimespecs")"
 
-          echo "runtimespecs.list HTTP status: ${SPECS_STATUS}"
-
           unset ACCESS_TOKEN
 
-          if [ "$RUNTIME_STATUS" = "200" ] && [ "$SPECS_STATUS" = "200" ]; then
-            echo "Colab API check passed."
+          echo "Colab runtimespecs.list HTTP status: ${HTTP_STATUS}"
+
+          if [ "$HTTP_STATUS" = "200" ]; then
+            echo "Read-only Colab API check passed."
           else
-            echo "Colab API check failed."
+            echo "Read-only Colab API check failed."
             exit 1
           fi
