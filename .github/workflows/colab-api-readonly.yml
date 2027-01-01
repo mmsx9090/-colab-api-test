@@ -1,5 +1,5 @@
-
-name: Colab Runtime Specs Check
+```yaml
+name: Colab Active Runtime Check
 
 on:
   workflow_dispatch:
@@ -8,12 +8,12 @@ permissions:
   contents: read
 
 jobs:
-  check-colab-runtime-specs:
+  check-colab-runtimes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      - name: Get Colab Runtime Specifications
+      - name: Check Active Colab Runtimes
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
@@ -22,10 +22,12 @@ jobs:
         run: |
           set -euo pipefail
 
+          echo "Checking required GitHub Secrets..."
+
           if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ] || \
              [ -z "${GOOGLE_OAUTH_CLIENT_SECRET:-}" ] || \
              [ -z "${GOOGLE_OAUTH_REFRESH_TOKEN:-}" ]; then
-            echo "Required GitHub Secrets are missing."
+            echo "ERROR: Required GitHub Secrets are missing."
             exit 1
           fi
 
@@ -44,51 +46,61 @@ jobs:
           TOKEN_BODY="${TOKEN_RESPONSE%$'\n'HTTP_STATUS:*}"
 
           if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Google OAuth error (HTTP $HTTP_STATUS):"
+            echo "Google OAuth failed (HTTP $HTTP_STATUS)."
+            echo "Response:"
             echo "$TOKEN_BODY"
             exit 1
           fi
 
-          ACCESS_TOKEN="$(python -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<< "$TOKEN_BODY")"
+          ACCESS_TOKEN="$(python -c \
+            'import json,sys; print(json.load(sys.stdin)["access_token"])' \
+            <<< "$TOKEN_BODY")"
 
           unset TOKEN_RESPONSE TOKEN_BODY
 
           echo "Google authentication successful."
-          echo "Fetching Colab runtime specifications..."
+          echo "Checking existing Colab runtimes..."
 
           API_RESPONSE="$(curl --silent --show-error \
             -w '\nHTTP_STATUS:%{http_code}' \
             -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-            "https://colaboratory.googleapis.com/v1beta/runtimespecs")"
+            "https://colaboratory.googleapis.com/v1beta/runtimes")"
 
           HTTP_STATUS="${API_RESPONSE##*HTTP_STATUS:}"
           API_BODY="${API_RESPONSE%$'\n'HTTP_STATUS:*}"
 
           unset ACCESS_TOKEN
 
-          echo "Colab API HTTP status: ${HTTP_STATUS}"
+          echo "Colab API HTTP status: $HTTP_STATUS"
 
           if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Colab API request failed:"
+            echo "Colab API request failed."
             echo "$API_BODY"
             exit 1
           fi
 
-          echo "Available runtime specifications:"
+          echo ""
+          echo "Existing Colab Runtime information:"
 
           python -c '
           import json, sys
+
           data = json.load(sys.stdin)
-          specs = data.get("runtimeSpecs", [])
+          runtimes = data.get("runtimes", [])
 
-          print("Number of runtime specifications:", len(specs))
+          print("Number of existing runtimes:", len(runtimes))
 
-          for index, item in enumerate(specs, 1):
-              print(f"\n--- Runtime Specification {index} ---")
-              print(json.dumps(item, indent=2))
+          if not runtimes:
+              print("\nNo existing runtimes were returned.")
+          else:
+              for index, runtime in enumerate(runtimes, 1):
+                  print(f"\n--- Runtime {index} ---")
+                  print(json.dumps(runtime, indent=2))
           ' <<< "$API_BODY"
 
           unset API_RESPONSE API_BODY
 
           echo ""
-          echo "Colab runtime specifications retrieved successfully."
+          echo "Colab runtime check completed successfully."
+          echo "No new runtime was created."
+
