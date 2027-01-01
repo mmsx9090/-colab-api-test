@@ -1,0 +1,124 @@
+
+name: Colab Runtime Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-runtime:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Verify Colab Runtime
+        shell: bash
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          GOOGLE_OAUTH_REFRESH_TOKEN: ${{ secrets.GOOGLE_OAUTH_REFRESH_TOKEN }}
+
+        run: |
+          set -euo pipefail
+
+          BASE_URL="https://colaboratory.googleapis.com/v1beta"
+
+          echo "Checking GitHub Secrets..."
+
+          if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ] || \
+             [ -z "${GOOGLE_OAUTH_CLIENT_SECRET:-}" ] || \
+             [ -z "${GOOGLE_OAUTH_REFRESH_TOKEN:-}" ]; then
+            echo "ERROR: Required GitHub Secrets are missing."
+            exit 1
+          fi
+
+          echo "Requesting Google access token..."
+
+          TOKEN_RESPONSE="$(curl --silent --show-error \
+            -w '\nHTTP_STATUS:%{http_code}' \
+            -X POST "https://oauth2.googleapis.com/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "client_id=${GOOGLE_OAUTH_CLIENT_ID}" \
+            --data-urlencode "client_secret=${GOOGLE_OAUTH_CLIENT_SECRET}" \
+            --data-urlencode "refresh_token=${GOOGLE_OAUTH_REFRESH_TOKEN}" \
+            --data-urlencode "grant_type=refresh_token")"
+
+          HTTP_STATUS="${TOKEN_RESPONSE##*HTTP_STATUS:}"
+          TOKEN_BODY="${TOKEN_RESPONSE%$'\n'HTTP_STATUS:*}"
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Google OAuth failed: HTTP $HTTP_STATUS"
+            echo "$TOKEN_BODY"
+            exit 1
+          fi
+
+          ACCESS_TOKEN="$(python3 -c \
+            'import json,sys; print(json.load(sys.stdin)["access_token"])' \
+            <<< "$TOKEN_BODY")"
+
+          unset TOKEN_RESPONSE TOKEN_BODY
+
+          echo "Google authentication successful."
+          echo "Requesting Colab runtime list..."
+
+          VERIFY_RESPONSE="$(curl --silent --show-error \
+            -w '\nHTTP_STATUS:%{http_code}' \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            "${BASE_URL}/runtimes")"
+
+          HTTP_STATUS="${VERIFY_RESPONSE##*HTTP_STATUS:}"
+          VERIFY_BODY="${VERIFY_RESPONSE%$'\n'HTTP_STATUS:*}"
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Runtime list failed: HTTP $HTTP_STATUS"
+            echo "$VERIFY_BODY"
+            exit 1
+          fi
+
+          echo "Colab API HTTP status: $HTTP_STATUS"
+
+          python3 -c '
+          import json, sys
+
+          data = json.load(sys.stdin)
+          runtimes = data.get("runtimes", [])
+
+          print("Number of existing runtimes:", len(runtimes))
+
+          if not runtimes:
+              print("No runtime found.")
+              sys.exit(2)
+
+          t4_found = False
+
+          for runtime in runtimes:
+              spec = runtime.get("runtimeSpec", {})
+
+              print("--------------------------------")
+              print("Runtime name:", runtime.get("name", "unknown"))
+              print("GPU:", spec.get("accelerator", "unknown"))
+              print("Variant:", spec.get("variant", "unknown"))
+              print("Shape:", spec.get("shape", "unknown"))
+              print("Runtime version:", runtime.get("version", "unknown"))
+              print("Connection information available:",
+                    bool(runtime.get("connectionInfo")))
+
+              if (
+                  spec.get("variant") == "VARIANT_GPU"
+                  and spec.get("accelerator") == "T4"
+                  and spec.get("shape") == "SHAPE_STANDARD"
+              ):
+                  t4_found = True
+
+          if t4_found:
+              print("--------------------------------")
+              print("SUCCESS: T4 Standard runtime verified.")
+              sys.exit(0)
+
+          print("--------------------------------")
+          print("A runtime exists, but T4 Standard was not found.")
+          sys.exit(1)
+          ' <<< "$VERIFY_BODY"
+
+          unset VERIFY_RESPONSE VERIFY_BODY ACCESS_TOKEN
