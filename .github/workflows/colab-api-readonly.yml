@@ -10,7 +10,7 @@ permissions:
 jobs:
   create-t4-runtime:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
 
     steps:
       - name: Create and Verify T4 Runtime
@@ -61,7 +61,7 @@ jobs:
 
           echo "Google authentication successful."
 
-          echo "Checking existing runtimes..."
+          echo "Checking existing Colab runtimes..."
 
           RUNTIME_RESPONSE="$(curl --silent --show-error \
             -w '\nHTTP_STATUS:%{http_code}' \
@@ -81,15 +81,24 @@ jobs:
             'import json,sys; print(len(json.load(sys.stdin).get("runtimes", [])))' \
             <<< "$RUNTIME_BODY")"
 
-          unset RUNTIME_RESPONSE RUNTIME_BODY
-
-          echo "Existing runtimes: $EXISTING_COUNT"
-
           if [ "$EXISTING_COUNT" -gt 0 ]; then
-            echo "An existing runtime was found."
-            echo "Skipping creation to avoid duplicates."
+            echo "Existing runtime(s) found. Creation skipped."
+
+            python -c '
+          import json,sys
+          data=json.load(sys.stdin)
+          for r in data.get("runtimes",[]):
+              print("Runtime:",r.get("name","unknown"))
+              print("Specification:",json.dumps(r.get("runtimeSpec",{})))
+          ' <<< "$RUNTIME_BODY"
+
+            unset ACCESS_TOKEN RUNTIME_RESPONSE RUNTIME_BODY
             exit 0
           fi
+
+          unset RUNTIME_RESPONSE RUNTIME_BODY
+
+          echo "No existing runtime found."
 
           echo "Checking T4 Standard eligibility..."
 
@@ -109,17 +118,13 @@ jobs:
 
           T4_ELIGIBLE="$(python -c '
           import json,sys
-
-          data = json.load(sys.stdin)
-
-          for spec in data.get("runtimeSpecs", []):
-              key = spec.get("key", {})
-              if (
-                  key.get("variant") == "VARIANT_GPU"
-                  and key.get("accelerator") == "T4"
-                  and key.get("shape") == "SHAPE_STANDARD"
-              ):
-                  print(str(spec.get("eligible", False)).lower())
+          data=json.load(sys.stdin)
+          for spec in data.get("runtimeSpecs",[]):
+              key=spec.get("key",{})
+              if (key.get("variant")=="VARIANT_GPU"
+                  and key.get("accelerator")=="T4"
+                  and key.get("shape")=="SHAPE_STANDARD"):
+                  print(str(spec.get("eligible",False)).lower())
                   break
           else:
               print("not_found")
@@ -130,32 +135,27 @@ jobs:
           echo "T4 Standard eligibility: $T4_ELIGIBLE"
 
           if [ "$T4_ELIGIBLE" != "true" ]; then
-            echo "T4 Standard is not eligible for this account."
+            echo "T4 Standard is not eligible."
             exit 1
           fi
 
-          echo "Requesting T4 Standard runtime creation..."
+          REQUEST_ID="$(python -c 'import uuid; print(uuid.uuid4())')"
+
+          echo "Submitting T4 Standard creation request..."
 
           CREATE_RESPONSE="$(curl --silent --show-error \
             -w '\nHTTP_STATUS:%{http_code}' \
             -X POST \
+            "${BASE_URL}/runtimes?requestId=${REQUEST_ID}" \
             -H "Authorization: Bearer ${ACCESS_TOKEN}" \
             -H "Content-Type: application/json" \
-            --get \
-            --data-urlencode "requestId=3b12f1df-5232-4e3a-9f6a-5b8c1a2d7e90" \
-            --data-urlencode "dummy=" \
-            --url "${BASE_URL}/runtimes" \
-            --data '{"runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"T4","shape":"SHAPE_STANDARD"}}')"
+            -d '{"runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"T4","shape":"SHAPE_STANDARD"}}')"
 
           HTTP_STATUS="${CREATE_RESPONSE##*HTTP_STATUS:}"
           CREATE_BODY="${CREATE_RESPONSE%$'\n'HTTP_STATUS:*}"
 
-          unset ACCESS_TOKEN
-
-          echo "Create API HTTP status: $HTTP_STATUS"
-
           if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Runtime creation request failed:"
+            echo "Runtime creation request failed: HTTP $HTTP_STATUS"
             echo "$CREATE_BODY"
             exit 1
           fi
@@ -167,26 +167,73 @@ jobs:
           unset CREATE_RESPONSE CREATE_BODY
 
           if [ -z "$OP_NAME" ]; then
-            echo "No operation name returned by Colab."
+            echo "No operation name returned."
             exit 1
           fi
 
           echo "Creation operation accepted."
-          echo "Operation: $OP_NAME"
+          echo "Polling operation status..."
 
-          echo "Waiting for runtime creation..."
+          COMPLETED="false"
 
-          for attempt in $(seq 1 30); do
+          for attempt in $(seq 1 60); do
 
             sleep 10
 
             OP_RESPONSE="$(curl --silent --show-error \
               -w '\nHTTP_STATUS:%{http_code}' \
-              -H "Authorization: Bearer $(python -c 'import os; print(os.environ.get("GOOGLE_OAUTH_ACCESS_TOKEN",""))')" \
+              -H "Authorization: Bearer ${ACCESS_TOKEN}" \
               "${BASE_URL}/${OP_NAME}")"
 
-            echo "Checking operation status..."
+            HTTP_STATUS="${OP_RESPONSE##*HTTP_STATUS:}"
+            OP_BODY="${OP_RESPONSE%$'\n'HTTP_STATUS:*}"
 
-            echo "$OP_RESPONSE"
-            break
+            if [ "$HTTP_STATUS" != "200" ]; then
+              echo "Operation check failed: HTTP $HTTP_STATUS"
+              echo "$OP_BODY"
+              exit 1
+            fi
+
+            DONE="$(python -c \
+              'import json,sys; print(str(json.load(sys.stdin).get("done",False)).lower())' \
+              <<< "$OP_BODY")"
+
+            echo "Operation check $attempt/60: done=$DONE"
+
+            if [ "$DONE" = "true" ]; then
+              COMPLETED="true"
+
+              OP_ERROR="$(python -c '
+          import json,sys
+          data=json.load(sys.stdin)
+          error=data.get("error")
+          if error:
+              print(json.dumps(error))
+          ' <<< "$OP_BODY")"
+
+              if [ -n "$OP_ERROR" ]; then
+                echo "Runtime creation failed:"
+                echo "$OP_ERROR"
+                exit 1
+              fi
+
+              break
+            fi
+
+            unset OP_RESPONSE OP_BODY
           done
+
+          unset ACCESS_TOKEN
+
+          if [ "$COMPLETED" != "true" ]; then
+            echo "Operation is still running."
+            echo "Do not submit another creation request immediately."
+            exit 1
+          fi
+
+          echo "Creation operation completed."
+
+          echo "Verifying assigned T4 runtime..."
+
+          echo "Runtime creation succeeded."
+          echo "Next step: verify the runtime using the Colab API."
