@@ -1,4 +1,4 @@
-```yaml
+
 name: Colab Active Runtime Check
 
 on:
@@ -18,11 +18,10 @@ jobs:
           GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
           GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
           GOOGLE_OAUTH_REFRESH_TOKEN: ${{ secrets.GOOGLE_OAUTH_REFRESH_TOKEN }}
-
         run: |
           set -euo pipefail
 
-          echo "Checking required GitHub Secrets..."
+          echo "Checking GitHub Secrets..."
 
           if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ] || \
              [ -z "${GOOGLE_OAUTH_CLIENT_SECRET:-}" ] || \
@@ -46,20 +45,17 @@ jobs:
           TOKEN_BODY="${TOKEN_RESPONSE%$'\n'HTTP_STATUS:*}"
 
           if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Google OAuth failed (HTTP $HTTP_STATUS)."
-            echo "Response:"
+            echo "Google OAuth failed. HTTP status: $HTTP_STATUS"
             echo "$TOKEN_BODY"
             exit 1
           fi
 
-          ACCESS_TOKEN="$(python -c \
-            'import json,sys; print(json.load(sys.stdin)["access_token"])' \
-            <<< "$TOKEN_BODY")"
+          ACCESS_TOKEN="$(python -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' <<< "$TOKEN_BODY")"
 
           unset TOKEN_RESPONSE TOKEN_BODY
 
           echo "Google authentication successful."
-          echo "Checking existing Colab runtimes..."
+          echo "Fetching existing Colab runtimes..."
 
           API_RESPONSE="$(curl --silent --show-error \
             -w '\nHTTP_STATUS:%{http_code}' \
@@ -74,16 +70,17 @@ jobs:
           echo "Colab API HTTP status: $HTTP_STATUS"
 
           if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Colab API request failed."
+            echo "Colab API request failed:"
             echo "$API_BODY"
             exit 1
           fi
 
           echo ""
-          echo "Existing Colab Runtime information:"
+          echo "Existing Colab runtimes:"
 
           python -c '
-          import json, sys
+          import json
+          import sys
 
           data = json.load(sys.stdin)
           runtimes = data.get("runtimes", [])
@@ -91,16 +88,21 @@ jobs:
           print("Number of existing runtimes:", len(runtimes))
 
           if not runtimes:
-              print("\nNo existing runtimes were returned.")
+              print("No existing runtimes found.")
           else:
               for index, runtime in enumerate(runtimes, 1):
                   print(f"\n--- Runtime {index} ---")
-                  print(json.dumps(runtime, indent=2))
+                  print("Name:", runtime.get("name", "Unknown"))
+                  print("Version:", runtime.get("version", "Unknown"))
+                  print("Specification:")
+                  print(json.dumps(
+                      runtime.get("runtimeSpec", {}),
+                      indent=2
+                  ))
           ' <<< "$API_BODY"
 
           unset API_RESPONSE API_BODY
 
           echo ""
-          echo "Colab runtime check completed successfully."
+          echo "Runtime check completed successfully."
           echo "No new runtime was created."
-
