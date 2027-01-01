@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Verify Colab Runtime
+      - name: Connect to existing Colab T4 and test Jupyter
         shell: bash
         env:
           GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
@@ -36,6 +36,7 @@ jobs:
           echo "Requesting Google access token..."
 
           TOKEN_RESPONSE="$(curl --silent --show-error \
+            --max-time 30 \
             -w '\nHTTP_STATUS:%{http_code}' \
             -X POST "https://oauth2.googleapis.com/token" \
             -H "Content-Type: application/x-www-form-urlencoded" \
@@ -49,7 +50,6 @@ jobs:
 
           if [ "$HTTP_STATUS" != "200" ]; then
             echo "Google OAuth failed: HTTP $HTTP_STATUS"
-            echo "$TOKEN_BODY"
             exit 1
           fi
 
@@ -57,68 +57,117 @@ jobs:
             'import json,sys; print(json.load(sys.stdin)["access_token"])' \
             <<< "$TOKEN_BODY")"
 
+          echo "::add-mask::$ACCESS_TOKEN"
+
           unset TOKEN_RESPONSE TOKEN_BODY
 
           echo "Google authentication successful."
-          echo "Requesting Colab runtime list..."
+          echo "Requesting existing Colab runtimes..."
 
-          VERIFY_RESPONSE="$(curl --silent --show-error \
+          RUNTIME_RESPONSE="$(curl --silent --show-error \
+            --max-time 30 \
             -w '\nHTTP_STATUS:%{http_code}' \
             -H "Authorization: Bearer ${ACCESS_TOKEN}" \
             "${BASE_URL}/runtimes")"
 
-          HTTP_STATUS="${VERIFY_RESPONSE##*HTTP_STATUS:}"
-          VERIFY_BODY="${VERIFY_RESPONSE%$'\n'HTTP_STATUS:*}"
+          HTTP_STATUS="${RUNTIME_RESPONSE##*HTTP_STATUS:}"
+          RUNTIME_BODY="${RUNTIME_RESPONSE%$'\n'HTTP_STATUS:*}"
 
           if [ "$HTTP_STATUS" != "200" ]; then
             echo "Runtime list failed: HTTP $HTTP_STATUS"
-            echo "$VERIFY_BODY"
             exit 1
           fi
 
           echo "Colab API HTTP status: $HTTP_STATUS"
 
-          python3 -c '
-          import json, sys
+          RUNTIME_INFO="$(
+            RUNTIME_JSON="$RUNTIME_BODY" python3 - <<'PY'
+          import json
+          import os
+          import sys
 
-          data = json.load(sys.stdin)
+          data = json.loads(os.environ["RUNTIME_JSON"])
           runtimes = data.get("runtimes", [])
 
-          print("Number of existing runtimes:", len(runtimes))
-
-          if not runtimes:
-              print("No runtime found.")
-              sys.exit(2)
-
-          t4_found = False
+          print("Number of runtimes:", len(runtimes), file=sys.stderr)
 
           for runtime in runtimes:
               spec = runtime.get("runtimeSpec", {})
-
-              print("--------------------------------")
-              print("Runtime name:", runtime.get("name", "unknown"))
-              print("GPU:", spec.get("accelerator", "unknown"))
-              print("Variant:", spec.get("variant", "unknown"))
-              print("Shape:", spec.get("shape", "unknown"))
-              print("Runtime version:", runtime.get("version", "unknown"))
-              print("Connection information available:",
-                    bool(runtime.get("connectionInfo")))
 
               if (
                   spec.get("variant") == "VARIANT_GPU"
                   and spec.get("accelerator") == "T4"
                   and spec.get("shape") == "SHAPE_STANDARD"
               ):
-                  t4_found = True
+                  info = runtime.get("connectionInfo", {})
+                  url = info.get("url", "")
+                  token = info.get("token", "")
 
-          if t4_found:
-              print("--------------------------------")
-              print("SUCCESS: T4 Standard runtime verified.")
-              sys.exit(0)
+                  if not url or not token:
+                      print(
+                          "ERROR: Runtime connection information is incomplete.",
+                          file=sys.stderr
+                      )
+                      sys.exit(1)
 
-          print("--------------------------------")
-          print("A runtime exists, but T4 Standard was not found.")
+                  print(runtime.get("name", "unknown"))
+                  print(url)
+                  print(token)
+                  sys.exit(0)
+
+          print("ERROR: No T4 Standard runtime found.", file=sys.stderr)
           sys.exit(1)
-          ' <<< "$VERIFY_BODY"
+          PY
+          )"
 
-          unset VERIFY_RESPONSE VERIFY_BODY ACCESS_TOKEN
+          unset RUNTIME_BODY RUNTIME_RESPONSE
+
+          RUNTIME_NAME="$(printf '%s\n' "$RUNTIME_INFO" | sed -n '1p')"
+          COLAB_URL="$(printf '%s\n' "$RUNTIME_INFO" | sed -n '2p')"
+          PROXY_TOKEN="$(printf '%s\n' "$RUNTIME_INFO" | sed -n '3p')"
+
+          unset RUNTIME_INFO
+
+          if [ -z "$COLAB_URL" ] || [ -z "$PROXY_TOKEN" ]; then
+            echo "ERROR: Could not extract runtime connection information."
+            exit 1
+          fi
+
+          echo "::add-mask::$COLAB_URL"
+          echo "::add-mask::$PROXY_TOKEN"
+
+          echo "T4 Standard runtime found."
+          echo "Runtime name: $RUNTIME_NAME"
+          echo "Connection information received securely."
+
+          echo "Testing Jupyter server..."
+
+          JUPYTER_RESPONSE="$(curl --silent --show-error \
+            --max-time 30 \
+            -w '\nHTTP_STATUS:%{http_code}' \
+            -H "X-Colab-Runtime-Proxy-Token: ${PROXY_TOKEN}" \
+            "${COLAB_URL%/}/api/status")"
+
+          HTTP_STATUS="${JUPYTER_RESPONSE##*HTTP_STATUS:}"
+          JUPYTER_BODY="${JUPYTER_RESPONSE%$'\n'HTTP_STATUS:*}"
+
+          unset ACCESS_TOKEN PROXY_TOKEN COLAB_URL
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "Jupyter status request failed: HTTP $HTTP_STATUS"
+            unset JUPYTER_RESPONSE JUPYTER_BODY
+            exit 1
+          fi
+
+          if ! python3 -c \
+            'import json,sys; json.load(sys.stdin)' \
+            <<< "$JUPYTER_BODY"; then
+            echo "ERROR: Jupyter returned an invalid JSON response."
+            exit 1
+          fi
+
+          unset JUPYTER_RESPONSE JUPYTER_BODY
+
+          echo "Jupyter API HTTP status: $HTTP_STATUS"
+          echo "SUCCESS: Colab T4 runtime is reachable."
+          echo "Jupyter status endpoint responded successfully."
