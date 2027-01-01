@@ -1,0 +1,257 @@
+
+name: Colab GPU Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Test GPU on Colab Runtime
+        shell: bash
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          GOOGLE_OAUTH_REFRESH_TOKEN: ${{ secrets.GOOGLE_OAUTH_REFRESH_TOKEN }}
+
+        run: |
+          set -euo pipefail
+
+          BASE_URL="https://colaboratory.googleapis.com/v1beta"
+
+          echo "Checking GitHub Secrets..."
+
+          if [ -z "$GOOGLE_OAUTH_CLIENT_ID" ] || \
+             [ -z "$GOOGLE_OAUTH_CLIENT_SECRET" ] || \
+             [ -z "$GOOGLE_OAUTH_REFRESH_TOKEN" ]; then
+            echo "ERROR: Missing GitHub Secrets."
+            exit 1
+          fi
+
+          echo "Requesting Google access token..."
+
+          TOKEN_RESPONSE=$(curl --silent --show-error \
+            --max-time 30 \
+            -w '\nHTTP_STATUS:%{http_code}' \
+            -X POST "https://oauth2.googleapis.com/token" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "client_id=${GOOGLE_OAUTH_CLIENT_ID}" \
+            --data-urlencode "client_secret=${GOOGLE_OAUTH_CLIENT_SECRET}" \
+            --data-urlencode "refresh_token=${GOOGLE_OAUTH_REFRESH_TOKEN}" \
+            --data-urlencode "grant_type=refresh_token")
+
+          HTTP_STATUS="${TOKEN_RESPONSE##*HTTP_STATUS:}"
+          TOKEN_BODY="${TOKEN_RESPONSE%$'\n'HTTP_STATUS:*}"
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "ERROR: Google OAuth failed: HTTP $HTTP_STATUS"
+            exit 1
+          fi
+
+          ACCESS_TOKEN=$(python3 -c \
+            'import json,sys; print(json.load(sys.stdin)["access_token"])' \
+            <<< "$TOKEN_BODY")
+
+          echo "::add-mask::$ACCESS_TOKEN"
+
+          unset TOKEN_RESPONSE TOKEN_BODY
+
+          echo "Google authentication successful."
+          echo "Finding existing T4 runtime..."
+
+          RUNTIME_RESPONSE=$(curl --silent --show-error \
+            --max-time 30 \
+            -w '\nHTTP_STATUS:%{http_code}' \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            "${BASE_URL}/runtimes")
+
+          HTTP_STATUS="${RUNTIME_RESPONSE##*HTTP_STATUS:}"
+          RUNTIME_BODY="${RUNTIME_RESPONSE%$'\n'HTTP_STATUS:*}"
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "ERROR: Runtime list failed: HTTP $HTTP_STATUS"
+            exit 1
+          fi
+
+          RUNTIME_NAME=$(RUNTIME_JSON="$RUNTIME_BODY" python3 - <<'PY'
+          import json, os, sys
+
+          data = json.loads(os.environ["RUNTIME_JSON"])
+
+          for runtime in data.get("runtimes", []):
+              spec = runtime.get("runtimeSpec", {})
+
+              if (
+                  spec.get("variant") == "VARIANT_GPU"
+                  and spec.get("accelerator") == "T4"
+                  and spec.get("shape") == "SHAPE_STANDARD"
+              ):
+                  print(runtime["name"])
+                  sys.exit(0)
+
+          print("ERROR: No T4 Standard runtime found.", file=sys.stderr)
+          sys.exit(1)
+          PY
+          )
+
+          unset RUNTIME_RESPONSE RUNTIME_BODY
+
+          echo "Runtime found: $RUNTIME_NAME"
+          echo "Preparing GPU test..."
+
+          EXECUTION_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
+
+          REQUEST_BODY=$(python3 - "$RUNTIME_NAME" "$EXECUTION_ID" <<'PY'
+          import json, sys
+
+          runtime = sys.argv[1]
+          execution_id = sys.argv[2]
+
+          code = """
+          import sys
+          print("PYTHON_VERSION:", sys.version.split()[0])
+
+          import torch
+
+          print("PYTORCH_VERSION:", torch.__version__)
+          print("CUDA_AVAILABLE:", torch.cuda.is_available())
+
+          if not torch.cuda.is_available():
+              raise RuntimeError("CUDA GPU is not available.")
+
+          print("GPU_NAME:", torch.cuda.get_device_name(0))
+          print("GPU_MEMORY_GB:",
+                round(torch.cuda.get_device_properties(0).total_memory / 1024**3, 2))
+
+          x = torch.randn((1024, 1024), device="cuda")
+          y = torch.randn((1024, 1024), device="cuda")
+          z = torch.matmul(x, y)
+
+          torch.cuda.synchronize()
+
+          print("CUDA_TEST:", "PASSED")
+          print("RESULT_SHAPE:", tuple(z.shape))
+          """
+
+          print(json.dumps({
+              "jsonrpc": "2.0",
+              "id": 1,
+              "method": "tools/call",
+              "params": {
+                  "name": "execute_code",
+                  "arguments": {
+                      "runtime": runtime,
+                      "executionId": execution_id,
+                      "code": code
+                  }
+              }
+          }))
+          PY
+          )
+
+          echo "Sending GPU test to Colab..."
+
+          MCP_RESPONSE=$(curl --silent --show-error \
+            --max-time 120 \
+            -X POST "https://colaboratory.googleapis.com/mcp" \
+            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json, text/event-stream" \
+            --data "$REQUEST_BODY")
+
+          unset ACCESS_TOKEN REQUEST_BODY
+
+          echo "Processing Colab response..."
+
+          printf '%s' "$MCP_RESPONSE" | python3 -c '
+          import sys, json
+
+          raw = sys.stdin.read()
+          messages = []
+
+          for line in raw.splitlines():
+              if line.startswith("data:"):
+                  payload = line[5:].strip()
+                  if payload and payload != "[DONE]":
+                      try:
+                          messages.append(json.loads(payload))
+                      except json.JSONDecodeError:
+                          pass
+
+          if not messages:
+              try:
+                  messages.append(json.loads(raw))
+              except json.JSONDecodeError:
+                  print("ERROR: Could not parse Colab response.")
+                  sys.exit(1)
+
+          def find_result(obj):
+              if isinstance(obj, dict):
+                  if any(k in obj for k in (
+                      "stdout", "stderr", "executionError"
+                  )):
+                      return obj
+
+                  for value in obj.values():
+                      found = find_result(value)
+                      if found is not None:
+                          return found
+
+              elif isinstance(obj, list):
+                  for value in obj:
+                      found = find_result(value)
+                      if found is not None:
+                          return found
+
+              return None
+
+          for message in messages:
+              if "error" in message:
+                  print("MCP ERROR:", json.dumps(
+                      message["error"], ensure_ascii=False
+                  ))
+                  sys.exit(1)
+
+          result = None
+
+          for message in reversed(messages):
+              result = find_result(message)
+              if result is not None:
+                  break
+
+          if result is None:
+              print("ERROR: No execution result found.")
+              print(json.dumps(messages, ensure_ascii=False)[:5000])
+              sys.exit(1)
+
+          stdout = result.get("stdout", "")
+          stderr = result.get("stderr", "")
+
+          print("---------- GPU TEST OUTPUT ----------")
+          print(stdout)
+
+          if stderr:
+              print("---------- STDERR ----------")
+              print(stderr)
+
+          error = result.get("executionError")
+
+          if error:
+              print("EXECUTION ERROR:")
+              print(json.dumps(error, ensure_ascii=False))
+              sys.exit(1)
+
+          if "CUDA_TEST: PASSED" not in stdout:
+              print("ERROR: GPU test did not complete successfully.")
+              sys.exit(1)
+
+          print("-------------------------------------")
+          print("SUCCESS: Colab T4 GPU is working.")
+          '
+
+          echo "GPU test completed successfully."
