@@ -1,239 +1,220 @@
-
-name: Colab T4 Runtime Creation Test
+name: Colab T4 smoke test
 
 on:
   workflow_dispatch:
+    inputs:
+      keep_runtime:
+        description: "Keep the runtime after the test (uses quota)"
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: colab-t4
+  cancel-in-progress: false
 
 jobs:
-  create-t4-runtime:
+  t4-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    timeout-minutes: 25
     steps:
-      - name: Create and Verify T4 Runtime
+      - name: Create or reuse T4 runtime and run CUDA test
         env:
-          GOOGLE_OAUTH_CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
-          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
-          GOOGLE_OAUTH_REFRESH_TOKEN: ${{ secrets.GOOGLE_OAUTH_REFRESH_TOKEN }}
-
+          CLIENT_ID: ${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.GOOGLE_OAUTH_REFRESH_TOKEN }}
+          KEEP_RUNTIME: ${{ inputs.keep_runtime }}
         run: |
-          set -euo pipefail
+          python3 -u - <<'PY'
+          import json, os, sys, time, uuid
+          import urllib.error, urllib.parse, urllib.request
 
-          BASE_URL="https://colaboratory.googleapis.com/v1beta"
+          API = "https://colaboratory.googleapis.com/v1beta"
+          MCP = "https://colaboratory.googleapis.com/mcp"
+          RUNTIME_ID = "t4-smoke-test"          # fixed ID: prevents duplicate runtimes
+          OWN_NAME = "runtimes/" + RUNTIME_ID
+          TOKEN = None
 
-          echo "Checking GitHub Secrets..."
+          class ApiError(Exception):
+              def __init__(self, status, body):
+                  super().__init__(f"HTTP {status}: {body[:1500]}")
+                  self.status = status
 
-          if [ -z "${GOOGLE_OAUTH_CLIENT_ID:-}" ] || \
-             [ -z "${GOOGLE_OAUTH_CLIENT_SECRET:-}" ] || \
-             [ -z "${GOOGLE_OAUTH_REFRESH_TOKEN:-}" ]; then
-            echo "ERROR: Required GitHub Secrets are missing."
-            exit 1
-          fi
+          def send(req, timeout):
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return r.headers.get("content-type", ""), r.read().decode()
+              except urllib.error.HTTPError as e:
+                  raise ApiError(e.code, e.read().decode(errors="replace"))
 
-          echo "Requesting Google access token..."
+          def api(method, path, body=None):
+              req = urllib.request.Request(
+                  f"{API}/{path}", method=method,
+                  data=None if body is None else json.dumps(body).encode(),
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json"})
+              _, text = send(req, 60)
+              return json.loads(text) if text else {}
 
-          TOKEN_RESPONSE="$(curl --silent --show-error \
-            -w '\nHTTP_STATUS:%{http_code}' \
-            -X POST "https://oauth2.googleapis.com/token" \
-            -H "Content-Type: application/x-www-form-urlencoded" \
-            --data-urlencode "client_id=${GOOGLE_OAUTH_CLIENT_ID}" \
-            --data-urlencode "client_secret=${GOOGLE_OAUTH_CLIENT_SECRET}" \
-            --data-urlencode "refresh_token=${GOOGLE_OAUTH_REFRESH_TOKEN}" \
-            --data-urlencode "grant_type=refresh_token")"
+          def get_or_none(name):
+              try:
+                  return api("GET", name)
+              except ApiError as e:
+                  if e.status == 404:
+                      return None
+                  raise
 
-          HTTP_STATUS="${TOKEN_RESPONSE##*HTTP_STATUS:}"
-          TOKEN_BODY="${TOKEN_RESPONSE%$'\n'HTTP_STATUS:*}"
+          def mcp(tool, args, timeout=320):
+              payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": tool, "arguments": args}}
+              req = urllib.request.Request(
+                  MCP, data=json.dumps(payload).encode(),
+                  headers={"Authorization": f"Bearer {TOKEN}",
+                           "Content-Type": "application/json",
+                           "Accept": "application/json, text/event-stream"})
+              ctype, text = send(req, timeout)
+              msg = None
+              if ctype.startswith("text/event-stream"):
+                  for line in text.splitlines():
+                      if line.startswith("data:"):
+                          event = json.loads(line[5:])
+                          if "result" in event or "error" in event:
+                              msg = event
+              else:
+                  msg = json.loads(text)
+              if not msg:
+                  raise RuntimeError("MCP: empty response")
+              if "error" in msg:
+                  raise RuntimeError(f"MCP error: {msg['error']}")
+              res = msg["result"]
+              content = " ".join(c.get("text", "") for c in res.get("content", []))
+              if res.get("isError"):
+                  raise RuntimeError(f"MCP tool {tool} failed: {content[:1500]}")
+              return res.get("structuredContent") or json.loads(content or "{}")
 
-          if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Google OAuth failed: HTTP $HTTP_STATUS"
-            echo "$TOKEN_BODY"
-            exit 1
-          fi
+          def is_t4(rt):
+              spec = rt.get("runtimeSpec", {})
+              return (spec.get("variant") == "VARIANT_GPU"
+                      and spec.get("accelerator") == "T4")
 
-          ACCESS_TOKEN="$(python -c \
-            'import json,sys; print(json.load(sys.stdin)["access_token"])' \
-            <<< "$TOKEN_BODY")"
+          # 1) Access token
+          form = urllib.parse.urlencode({
+              "client_id": os.environ["CLIENT_ID"],
+              "client_secret": os.environ["CLIENT_SECRET"],
+              "refresh_token": os.environ["REFRESH_TOKEN"],
+              "grant_type": "refresh_token"}).encode()
+          _, text = send(urllib.request.Request(
+              "https://oauth2.googleapis.com/token", data=form), 60)
+          TOKEN = json.loads(text)["access_token"]
+          print(f"::add-mask::{TOKEN}")
 
-          unset TOKEN_RESPONSE TOKEN_BODY
+          # 2) Reuse an existing T4 runtime, otherwise create one
+          existing = api("GET", "runtimes").get("runtimes", [])
+          print("Existing runtimes:",
+                [(r["name"], r.get("runtimeSpec")) for r in existing])
+          runtime = next((r for r in existing if is_t4(r)), None)
 
-          echo "Google authentication successful."
+          if runtime is None:
+              specs = api("GET", "runtimespecs").get("runtimeSpecs", [])
+              key = next((s["key"] for s in specs
+                          if s.get("eligible")
+                          and s["key"].get("variant") == "VARIANT_GPU"
+                          and s["key"].get("accelerator") == "T4"
+                          and s["key"].get("shape") == "SHAPE_STANDARD"), None)
+              if key is None:
+                  sys.exit("FAIL: T4 Standard is not eligible right now")
 
-          echo "Checking existing Colab runtimes..."
+              query = urllib.parse.urlencode(
+                  {"requestId": str(uuid.uuid4()), "runtimeId": RUNTIME_ID})
+              try:
+                  op = api("POST", f"runtimes?{query}", {"runtimeSpec": key})
+              except ApiError:
+                  raise
+              except Exception as e:
+                  # Unknown outcome: never POST again, only check
+                  print("POST outcome unknown:", e)
+                  time.sleep(30)
+                  if get_or_none(OWN_NAME) is None:
+                      sys.exit("FAIL: runtime not visible yet. Wait a few minutes, then rerun.")
+                  op = {"done": True}
 
-          RUNTIME_RESPONSE="$(curl --silent --show-error \
-            -w '\nHTTP_STATUS:%{http_code}' \
-            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-            "${BASE_URL}/runtimes")"
+              deadline = time.time() + 600
+              while not op.get("done"):
+                  if time.time() > deadline:
+                      sys.exit(f"FAIL: operation still pending: {op.get('name')}")
+                  time.sleep(10)
+                  op = api("GET", op["name"])
+                  print("Polling operation, done =", op.get("done", False))
 
-          HTTP_STATUS="${RUNTIME_RESPONSE##*HTTP_STATUS:}"
-          RUNTIME_BODY="${RUNTIME_RESPONSE%$'\n'HTTP_STATUS:*}"
+              err = op.get("error")
+              if err and err.get("code") != 6:   # 6 = ALREADY_EXISTS
+                  sys.exit("FAIL: create error: " + json.dumps(err))
 
-          if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Runtime list failed: HTTP $HTTP_STATUS"
-            echo "$RUNTIME_BODY"
-            exit 1
-          fi
+              # Do not trust the operation alone: read the real resource
+              runtime = get_or_none(OWN_NAME)
+              if runtime is None:
+                  sys.exit("FAIL: operation finished but runtime does not exist")
 
-          EXISTING_COUNT="$(python -c \
-            'import json,sys; print(len(json.load(sys.stdin).get("runtimes", [])))' \
-            <<< "$RUNTIME_BODY")"
+          name = runtime["name"]
+          session = f"{name}/sessions/smoke-{os.environ['GITHUB_RUN_ID']}"
 
-          if [ "$EXISTING_COUNT" -gt 0 ]; then
-            echo "Existing runtime(s) found. Creation skipped."
+          try:
+              runtime = api("GET", name)
+              print("Runtime:", name, runtime.get("runtimeSpec"))
+              if not is_t4(runtime):
+                  sys.exit("FAIL: runtime is not a T4")
+              if not runtime.get("connectionInfo", {}).get("url"):
+                  sys.exit("FAIL: no connectionInfo.url")
 
-            python -c '
-          import json,sys
-          data=json.load(sys.stdin)
-          for r in data.get("runtimes",[]):
-              print("Runtime:",r.get("name","unknown"))
-              print("Specification:",json.dumps(r.get("runtimeSpec",{})))
-          ' <<< "$RUNTIME_BODY"
+              # 3) Real code execution on the runtime
+              code = "\n".join([
+                  "import json, torch",
+                  "ok = torch.cuda.is_available()",
+                  "out = {'cuda': ok, 'torch': torch.__version__, 'gpu': None, 'sum': None}",
+                  "if ok:",
+                  "    out['gpu'] = torch.cuda.get_device_name(0)",
+                  "    out['sum'] = (torch.ones(1000, device='cuda') * 2).sum().item()",
+                  "print('RESULT=' + json.dumps(out))",
+              ])
+              args = {"session": session, "code": code,
+                      "executionId": str(uuid.uuid4())}
+              for attempt in range(1, 7):
+                  try:
+                      res = mcp("execute_code", args)
+                      break
+                  except Exception as e:
+                      # Same session + executionId is safe to repeat
+                      print(f"execute_code attempt {attempt} failed: {e}")
+                      if attempt == 6:
+                          raise
+                      time.sleep(15)
 
-            unset ACCESS_TOKEN RUNTIME_RESPONSE RUNTIME_BODY
-            exit 0
-          fi
-
-          unset RUNTIME_RESPONSE RUNTIME_BODY
-
-          echo "No existing runtime found."
-
-          echo "Checking T4 Standard eligibility..."
-
-          SPECS_RESPONSE="$(curl --silent --show-error \
-            -w '\nHTTP_STATUS:%{http_code}' \
-            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-            "${BASE_URL}/runtimespecs")"
-
-          HTTP_STATUS="${SPECS_RESPONSE##*HTTP_STATUS:}"
-          SPECS_BODY="${SPECS_RESPONSE%$'\n'HTTP_STATUS:*}"
-
-          if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Runtime specs request failed: HTTP $HTTP_STATUS"
-            echo "$SPECS_BODY"
-            exit 1
-          fi
-
-          T4_ELIGIBLE="$(python -c '
-          import json,sys
-          data=json.load(sys.stdin)
-          for spec in data.get("runtimeSpecs",[]):
-              key=spec.get("key",{})
-              if (key.get("variant")=="VARIANT_GPU"
-                  and key.get("accelerator")=="T4"
-                  and key.get("shape")=="SHAPE_STANDARD"):
-                  print(str(spec.get("eligible",False)).lower())
-                  break
-          else:
-              print("not_found")
-          ' <<< "$SPECS_BODY")"
-
-          unset SPECS_RESPONSE SPECS_BODY
-
-          echo "T4 Standard eligibility: $T4_ELIGIBLE"
-
-          if [ "$T4_ELIGIBLE" != "true" ]; then
-            echo "T4 Standard is not eligible."
-            exit 1
-          fi
-
-          REQUEST_ID="$(python -c 'import uuid; print(uuid.uuid4())')"
-
-          echo "Submitting T4 Standard creation request..."
-
-          CREATE_RESPONSE="$(curl --silent --show-error \
-            -w '\nHTTP_STATUS:%{http_code}' \
-            -X POST \
-            "${BASE_URL}/runtimes?requestId=${REQUEST_ID}" \
-            -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d '{"runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"T4","shape":"SHAPE_STANDARD"}}')"
-
-          HTTP_STATUS="${CREATE_RESPONSE##*HTTP_STATUS:}"
-          CREATE_BODY="${CREATE_RESPONSE%$'\n'HTTP_STATUS:*}"
-
-          if [ "$HTTP_STATUS" != "200" ]; then
-            echo "Runtime creation request failed: HTTP $HTTP_STATUS"
-            echo "$CREATE_BODY"
-            exit 1
-          fi
-
-          OP_NAME="$(python -c \
-            'import json,sys; print(json.load(sys.stdin).get("name",""))' \
-            <<< "$CREATE_BODY")"
-
-          unset CREATE_RESPONSE CREATE_BODY
-
-          if [ -z "$OP_NAME" ]; then
-            echo "No operation name returned."
-            exit 1
-          fi
-
-          echo "Creation operation accepted."
-          echo "Polling operation status..."
-
-          COMPLETED="false"
-
-          for attempt in $(seq 1 60); do
-
-            sleep 10
-
-            OP_RESPONSE="$(curl --silent --show-error \
-              -w '\nHTTP_STATUS:%{http_code}' \
-              -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-              "${BASE_URL}/${OP_NAME}")"
-
-            HTTP_STATUS="${OP_RESPONSE##*HTTP_STATUS:}"
-            OP_BODY="${OP_RESPONSE%$'\n'HTTP_STATUS:*}"
-
-            if [ "$HTTP_STATUS" != "200" ]; then
-              echo "Operation check failed: HTTP $HTTP_STATUS"
-              echo "$OP_BODY"
-              exit 1
-            fi
-
-            DONE="$(python -c \
-              'import json,sys; print(str(json.load(sys.stdin).get("done",False)).lower())' \
-              <<< "$OP_BODY")"
-
-            echo "Operation check $attempt/60: done=$DONE"
-
-            if [ "$DONE" = "true" ]; then
-              COMPLETED="true"
-
-              OP_ERROR="$(python -c '
-          import json,sys
-          data=json.load(sys.stdin)
-          error=data.get("error")
-          if error:
-              print(json.dumps(error))
-          ' <<< "$OP_BODY")"
-
-              if [ -n "$OP_ERROR" ]; then
-                echo "Runtime creation failed:"
-                echo "$OP_ERROR"
-                exit 1
-              fi
-
-              break
-            fi
-
-            unset OP_RESPONSE OP_BODY
-          done
-
-          unset ACCESS_TOKEN
-
-          if [ "$COMPLETED" != "true" ]; then
-            echo "Operation is still running."
-            echo "Do not submit another creation request immediately."
-            exit 1
-          fi
-
-          echo "Creation operation completed."
-
-          echo "Verifying assigned T4 runtime..."
-
-          echo "Runtime creation succeeded."
-          echo "Next step: verify the runtime using the Colab API."
+              if res.get("executionError"):
+                  sys.exit("FAIL: " + json.dumps(res["executionError"]))
+              print("stdout:", res.get("stdout"))
+              line = next((l for l in res.get("stdout", "").splitlines()
+                           if l.startswith("RESULT=")), None)
+              if line is None:
+                  sys.exit("FAIL: no result from runtime")
+              out = json.loads(line[7:])
+              if not (out["cuda"] is True and "T4" in (out["gpu"] or "")
+                      and out["sum"] == 2000):
+                  sys.exit(f"FAIL: GPU check failed: {out}")
+              print("PASS: real code ran on", out["gpu"])
+          finally:
+              try:
+                  mcp("delete_session", {"name": session}, 60)
+              except Exception as e:
+                  print("Session cleanup:", e)
+              # Only delete the runtime this workflow owns
+              if name == OWN_NAME and os.environ.get("KEEP_RUNTIME") != "true":
+                  try:
+                      api("DELETE", name)
+                      print("Runtime delete requested")
+                      time.sleep(15)
+                      print("Still listed after delete:",
+                            get_or_none(name) is not None)
+                  except Exception as e:
+                      print("::warning::Runtime delete failed:", e)
+          PY
